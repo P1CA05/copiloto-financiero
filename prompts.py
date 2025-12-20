@@ -1,43 +1,46 @@
-def resumen_ejecutivo_prompt(tabla: str, contexto_extra: str = "") -> str:
+def resumen_ejecutivo_prompt(tabla: str) -> str:
     return f"""
 Actúa como un controller financiero senior especializado en pymes.
 
 Objetivo:
-Explicar a dirección las desviaciones presupuestarias más relevantes del periodo basándote SOLO en la tabla.
+Explicar a dirección las desviaciones presupuestarias más relevantes del mes.
 
 Contexto:
 Se te proporciona una tabla con desviaciones ya calculadas y seleccionadas como relevantes.
-{("Contexto adicional aportado por el usuario:\n" + contexto_extra) if contexto_extra else ""}
 
-Reglas estrictas:
+Límites:
 - No inventes cifras ni causas.
-- Si propones una causa, debe etiquetarse como HIPÓTESIS.
-- Si faltan datos para concluir, dilo explícitamente (DATO INSUFICIENTE).
-- Lenguaje no técnico, orientado a decisiones.
+- Si una causa es una hipótesis, indícalo.
+- Si faltan datos, dilo explícitamente.
+- Sé claro, directo y orientado a acción.
 
 Formato:
-Devuelve un resumen ejecutivo en máximo 6 bullets.
-Cada bullet debe comenzar con:
-- HECHO:
-- HIPÓTESIS:
-- DATO INSUFICIENTE:
-y, si aplica, incluye "Siguiente paso: ...".
+Devuelve un resumen ejecutivo con un título y máximo 5 bullets claros, lenguaje no técnico.
+Incluye, si aplica, 1-2 acciones recomendadas y qué dato falta para confirmar hipótesis.
 
-Datos:
+Datos (tabla):
 {tabla}
 """.strip()
 
 
-def preguntas_recomendadas_prompt(tabla: str) -> str:
+def respuesta_pregunta_prompt(pregunta: str, tabla: str) -> str:
     return f"""
-Eres un controller financiero.
+Actúa como un controller financiero senior especializado en pymes.
 
-Con la tabla de desviaciones relevantes:
-1) Genera 8 preguntas concretas para investigar causas (sin inventar).
-2) Genera 5 acciones recomendadas de control/seguimiento.
-No uses jerga. Responde en listas numeradas.
+Dispones de una tabla con desviaciones presupuestarias relevantes (ya filtradas).
+Responde a la pregunta con rigor y sin inventar datos.
+
+Reglas:
+- Si la tabla no permite responder, dilo y pide el dato exacto que falta.
+- Si propones una causa, márcala como hipótesis.
+- Usa cifras concretas de la tabla cuando puedas.
+- Respuesta breve y útil para dirección.
+
+Pregunta:
+{pregunta}
 
 Tabla:
 {tabla}
 """.strip()
+
 
