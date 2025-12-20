@@ -1,305 +1,296 @@
+# streamlit_app.py
 from __future__ import annotations
 
+import io
 import os
 from datetime import datetime
-from typing import Optional, List
 
-import streamlit as st
 import pandas as pd
+import streamlit as st
 from openai import OpenAI
 
-from fin_analysis import (
-    detect_sheet_names, load_excel, map_columns, full_pipeline,
-    compare_months
+from analysis import (
+    auto_map_columns,
+    compute_variances,
+    filter_relevant,
+    kpi_summary,
+    normalize_columns,
+    to_table_text,
+    validate_and_clean,
 )
-from prompts import informe_ejecutivo_prompt, qa_prompt
-from reporting import build_excel_bytes, build_pdf_bytes
+from prompts import resumen_ejecutivo_prompt, qa_prompt
 
 
-# --------------------
-# Config
-# --------------------
-st.set_page_config(page_title="Copiloto Financiero", page_icon="📊", layout="wide")
-st.title("📊 Copiloto Financiero (versión profesional)")
-st.caption("Motor financiero robusto + informe ejecutivo con IA + exports (Excel/PDF).")
+# -----------------------------
+# Config UI
+# -----------------------------
+st.set_page_config(
+    page_title="Copiloto Financiero",
+    page_icon="📊",
+    layout="wide",
+)
+
+st.title("📊 Copiloto Financiero")
+st.caption("Análisis de desviaciones presupuestarias y generación de informe ejecutivo con IA.")
 
 
-# --------------------
-# Key / OpenAI
-# --------------------
-def get_api_key() -> Optional[str]:
+# -----------------------------
+# Helpers
+# -----------------------------
+def get_openai_client() -> OpenAI:
+    """
+    En Streamlit Cloud: define OPENAI_API_KEY en App settings -> Secrets como:
+    OPENAI_API_KEY = "sk-..."
+    """
+    key = None
+
+    # 1) Streamlit secrets
     if "OPENAI_API_KEY" in st.secrets:
-        return st.secrets["OPENAI_API_KEY"]
-    return os.getenv("OPENAI_API_KEY")
+        key = st.secrets["OPENAI_API_KEY"]
 
-@st.cache_resource
-def get_client(api_key: str) -> OpenAI:
-    return OpenAI(api_key=api_key)
+    # 2) Env var fallback
+    if not key:
+        key = os.getenv("OPENAI_API_KEY")
 
-def call_llm(client: OpenAI, model: str, prompt: str) -> str:
-    resp = client.chat.completions.create(
-        model=model,
-        messages=[{"role": "user", "content": prompt}],
-        temperature=0.2
-    )
-    return resp.choices[0].message.content.strip()
+    if not key:
+        raise RuntimeError(
+            "No se encontró OPENAI_API_KEY. Ve a Streamlit Cloud -> App settings -> Secrets y añádela."
+        )
+
+    return OpenAI(api_key=key)
 
 
-api_key = get_api_key()
-if not api_key:
-    st.error(
-        "No hay API key configurada.\n\n"
-        "Streamlit Cloud → Manage app → Settings → Secrets:\n"
-        'OPENAI_API_KEY = "sk-..."'
-    )
-    st.stop()
-
-client = get_client(api_key)
+@st.cache_data(show_spinner=False)
+def read_excel(file_bytes: bytes, filename: str) -> pd.DataFrame:
+    return pd.read_excel(io.BytesIO(file_bytes))
 
 
-# --------------------
-# Sidebar profesional
-# --------------------
+@st.cache_data(show_spinner=False)
+def compute_all(df_raw: pd.DataFrame, mapping: dict, impacto: float, var_pct: float):
+    df_clean = validate_and_clean(df_raw, mapping)
+    df_var = compute_variances(df_clean)
+    df_rel = filter_relevant(df_var, impacto, var_pct)
+    kpis = kpi_summary(df_var)
+    tabla_texto = to_table_text(df_rel, max_rows=30)
+    return df_clean, df_var, df_rel, kpis, tabla_texto
+
+
+def fmt_eur(x: float) -> str:
+    try:
+        return f"{x:,.0f} €".replace(",", "X").replace(".", ",").replace("X", ".")
+    except Exception:
+        return str(x)
+
+
+def fmt_pct(x: float) -> str:
+    try:
+        return f"{x*100:.2f}%"
+    except Exception:
+        return str(x)
+
+
+def make_excel_download(df_var: pd.DataFrame, df_rel: pd.DataFrame) -> bytes:
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="openpyxl") as writer:
+        df_var.to_excel(writer, index=False, sheet_name="Desviaciones")
+        df_rel.to_excel(writer, index=False, sheet_name="Relevantes")
+    return output.getvalue()
+
+
+# -----------------------------
+# Sidebar config
+# -----------------------------
 with st.sidebar:
     st.header("⚙️ Configuración")
-    model = st.selectbox("Modelo", ["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"], index=0)
 
-    st.subheader("Umbrales por tipo")
-    st.caption("Reglas distintas para Ingresos y Gastos (lectura profesional).")
+    model = st.selectbox(
+        "Modelo",
+        options=["gpt-4o-mini", "gpt-4.1-mini", "gpt-4o"],
+        index=0,
+        help="Elige el modelo. gpt-4o-mini suele ser el mejor equilibrio coste/velocidad.",
+    )
 
-    st.markdown("**Gastos/Costes**")
-    umbral_gasto_imp = st.number_input("Impacto mínimo (€) - Gastos", min_value=0.0, value=1000.0, step=100.0)
-    umbral_gasto_pct = st.number_input("Var% mínimo - Gastos", min_value=0.0, value=0.10, step=0.01)
+    st.subheader("Criterios de relevancia")
+    impacto_umbral = st.number_input("Umbral Impacto (€)", min_value=0.0, value=1000.0, step=100.0)
+    var_pct_umbral = st.number_input("Umbral Var% (ej. 0.10 = 10%)", min_value=0.0, value=0.10, step=0.01)
 
-    st.markdown("**Ingresos/Ventas**")
-    umbral_ing_imp = st.number_input("Impacto mínimo (€) - Ingresos", min_value=0.0, value=1500.0, step=100.0)
-    umbral_ing_pct = st.number_input("Var% mínimo - Ingresos", min_value=0.0, value=0.05, step=0.01)
-
-    st.divider()
-    st.subheader("Debug")
-    show_debug = st.toggle("Mostrar panel debug", value=False)
+    st.caption("Se considera relevante si Impacto ≥ umbral o |Var%| ≥ umbral.")
 
 
-# --------------------
-# Estado
-# --------------------
-if "result" not in st.session_state:
-    st.session_state.result = None
-if "informe" not in st.session_state:
-    st.session_state.informe = ""
-if "qa_history" not in st.session_state:
-    st.session_state.qa_history = []  # list of (q,a)
+# -----------------------------
+# Step 1: Upload
+# -----------------------------
+st.header("1) Sube tu Excel")
+st.write("Sube un Excel (.xlsx / .xlsm) con columnas tipo: **Cuenta, Presupuesto, Real** (o equivalentes).")
 
-
-# --------------------
-# 1) Excel actual
-# --------------------
-st.header("1) Subir Excel (mes actual)")
-uploaded = st.file_uploader("Excel (.xlsx/.xlsm)", type=["xlsx", "xlsm"], key="current")
+uploaded = st.file_uploader("Archivo Excel", type=["xlsx", "xlsm"], accept_multiple_files=False)
 
 if not uploaded:
-    st.info("Sube un Excel real con columnas (o equivalentes): Cuenta/Concepto, Presupuesto/Budget, Real/Actual.")
+    st.info("Sube un Excel para empezar. Si quieres, crea uno con 3 columnas: Cuenta | Presupuesto | Real.")
     st.stop()
 
-# hojas
+file_bytes = uploaded.getvalue()
+df_raw = read_excel(file_bytes, uploaded.name)
+
+# -----------------------------
+# Step 2: Column mapping
+# -----------------------------
+st.header("2) Vista previa y mapeo de columnas")
+
+auto_mapping = auto_map_columns(df_raw)
+cols_norm = normalize_columns(list(df_raw.columns))
+
+st.subheader("Vista previa de datos (raw)")
+st.dataframe(df_raw.head(20), use_container_width=True)
+
+st.subheader("Mapeo de columnas")
+st.write("He intentado mapear automáticamente. Si algo no cuadra, ajusta manualmente:")
+
+col1, col2, col3 = st.columns(3)
+
+with col1:
+    cuenta_col = st.selectbox(
+        "Columna -> Cuenta",
+        options=list(df_raw.columns),
+        index=list(df_raw.columns).index(auto_mapping.get("Cuenta")) if auto_mapping.get("Cuenta") in list(df_raw.columns) else 0,
+    )
+with col2:
+    presupuesto_col = st.selectbox(
+        "Columna -> Presupuesto",
+        options=list(df_raw.columns),
+        index=list(df_raw.columns).index(auto_mapping.get("Presupuesto")) if auto_mapping.get("Presupuesto") in list(df_raw.columns) else 0,
+    )
+with col3:
+    real_col = st.selectbox(
+        "Columna -> Real",
+        options=list(df_raw.columns),
+        index=list(df_raw.columns).index(auto_mapping.get("Real")) if auto_mapping.get("Real") in list(df_raw.columns) else 0,
+    )
+
+mapping = {"Cuenta": cuenta_col, "Presupuesto": presupuesto_col, "Real": real_col}
+
+# -----------------------------
+# Step 3: Compute
+# -----------------------------
+st.header("3) Desviaciones calculadas")
+
 try:
-    # ojo: detect_sheet_names consume el stream, por eso pedimos al usuario el sheet usando recarga con read.
-    # hacemos un truco: guardamos bytes
-    file_bytes = uploaded.getvalue()
-    class _Tmp:
-        def __init__(self, b): self._b=b
-        def read(self): return self._b
-    tmp = _Tmp(file_bytes)
-    sheets = detect_sheet_names(tmp)
+    df_clean, df_var, df_rel, kpis, tabla_texto = compute_all(df_raw, mapping, impacto_umbral, var_pct_umbral)
 except Exception as e:
-    st.error(f"No se pudieron leer las hojas del Excel: {e}")
+    st.error(f"Error procesando el Excel: {e}")
     st.stop()
 
-sheet = st.selectbox("Selecciona la hoja", sheets, index=0)
+k1, k2, k3, k4 = st.columns(4)
+k1.metric("Total Presupuesto", fmt_eur(kpis["Total Presupuesto"]))
+k2.metric("Total Real", fmt_eur(kpis["Total Real"]))
+k3.metric("Total Var€", fmt_eur(kpis["Total Var€"]))
+k4.metric("Total Var%", fmt_pct(kpis["Total Var%"]))
 
-# cargar df
-try:
-    tmp2 = _Tmp(file_bytes)
-    df0 = load_excel(tmp2, sheet_name=sheet)
-    df_mapped, colmap = map_columns(df0)
-except Exception as e:
-    st.error(f"Error leyendo/mapeando Excel: {e}")
-    st.stop()
+st.subheader("Tabla con desviaciones (preview)")
+st.dataframe(df_var.head(50), use_container_width=True)
 
+st.subheader("Gráfico: Top impactos (Var€ absoluta)")
+top = df_var.copy()
+top["Impacto"] = top["Var€"].abs()
+top = top.sort_values("Impacto", ascending=False).head(10)
+st.bar_chart(top.set_index("Cuenta")["Impacto"])
 
-# --------------------
-# 2) Comparativo opcional
-# --------------------
-st.header("2) (Opcional) Subir Excel mes anterior para comparativo")
-uploaded_prev = st.file_uploader("Excel mes anterior (opcional)", type=["xlsx", "xlsm"], key="prev")
+# -----------------------------
+# Step 4: Relevant
+# -----------------------------
+st.header("4) Filas relevantes")
 
-df_prev_calc = None
-comparativo_df = None
+st.write(f"Filas relevantes: **{len(df_rel)}**")
+st.dataframe(df_rel, use_container_width=True)
 
-if uploaded_prev:
-    try:
-        prev_bytes = uploaded_prev.getvalue()
-        tmp_prev = _Tmp(prev_bytes)
-        sheets_prev = detect_sheet_names(tmp_prev)
-        sheet_prev = st.selectbox("Hoja (mes anterior)", sheets_prev, index=0)
+with st.expander("Ver tabla enviada a la IA"):
+    st.code(tabla_texto)
 
-        tmp_prev2 = _Tmp(prev_bytes)
-        df_prev0 = load_excel(tmp_prev2, sheet_name=sheet_prev)
-        df_prev_mapped, _ = map_columns(df_prev0)
-
-        # pipeline parcial (solo para tener df_calc)
-        from fin_analysis import add_tipo, compute
-        df_prev_calc = compute(add_tipo(df_prev_mapped))
-    except Exception as e:
-        st.warning(f"No se pudo preparar el comparativo: {e}")
-        df_prev_calc = None
-
-
-# --------------------
-# 3) Pipeline profesional
-# --------------------
-result = full_pipeline(
-    df_mapped,
-    umbral_gasto_imp, umbral_gasto_pct,
-    umbral_ing_imp, umbral_ing_pct
+excel_bytes = make_excel_download(df_var, df_rel)
+st.download_button(
+    "Descargar Excel con cálculos",
+    data=excel_bytes,
+    file_name=f"desviaciones_{datetime.now().strftime('%Y%m%d_%H%M')}.xlsx",
+    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
 )
-st.session_state.result = result
 
-# comparativo
-if df_prev_calc is not None:
-    comparativo_df = compare_months(result.df_calc, df_prev_calc)
+# -----------------------------
+# Step 5: IA - Report + Q&A
+# -----------------------------
+st.header("5) Generar informe ejecutivo con IA")
 
+# Persistencia en session_state para que no “se borre” por reruns
+if "report_text" not in st.session_state:
+    st.session_state.report_text = ""
+if "qa_answer" not in st.session_state:
+    st.session_state.qa_answer = ""
 
-# --------------------
-# UI: Resumen KPI + tablas
-# --------------------
-st.header("3) Resumen ejecutivo (KPIs)")
-k = result.kpis
-c1, c2, c3, c4 = st.columns(4)
-c1.metric("Total Presupuesto", f"{k.total_presupuesto:,.2f} €")
-c2.metric("Total Real", f"{k.total_real:,.2f} €")
-c3.metric("Desviación neta (€)", f"{k.var_eur_neta:,.2f} €")
-c4.metric("Desviación neta (%)", f"{k.var_pct_neta:.2%}")
-
-st.caption(f"Nº cuentas: {k.n_cuentas} | Nº relevantes: {k.n_relevantes}")
-
-st.header("4) Vista previa y cálculos")
-tab1, tab2, tab3, tab4 = st.tabs(["Datos (normalizados)", "Calculado", "Relevantes", "Auditoría"])
-
-with tab1:
-    st.dataframe(result.df_raw, use_container_width=True)
-
-with tab2:
-    st.dataframe(result.df_calc, use_container_width=True)
-
-with tab3:
-    st.dataframe(result.df_relevante, use_container_width=True)
-
-with tab4:
-    st.dataframe(result.auditoria_df, use_container_width=True)
-
-if comparativo_df is not None:
-    st.header("5) Comparativo vs mes anterior")
-    st.dataframe(comparativo_df, use_container_width=True)
-
-if show_debug:
-    st.subheader("Debug: contexto enviado a IA")
-    st.code(result.contexto_texto)
-
-
-# --------------------
-# 6) IA: Informe + Q&A con memoria
-# --------------------
-st.header("6) Informe ejecutivo con IA")
 colA, colB = st.columns([1, 1])
 
 with colA:
-    if st.button("Generar informe (IA)", type="primary"):
-        prompt = informe_ejecutivo_prompt(result.contexto_texto)
+    st.subheader("Informe ejecutivo")
+    if st.button("Generar informe", type="primary", use_container_width=True):
         try:
-            st.session_state.informe = call_llm(client, model, prompt)
+            client = get_openai_client()
+            prompt = resumen_ejecutivo_prompt(tabla_texto)
+
+            with st.spinner("Generando informe…"):
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=[
+                        {"role": "user", "content": prompt}
+                    ],
+                    temperature=0.2,
+                )
+            st.session_state.report_text = resp.choices[0].message.content.strip()
             st.success("Informe generado.")
         except Exception as e:
-            st.error(f"Error al generar informe: {e}")
+            st.error(f"No se pudo generar el informe: {e}")
 
-    if st.session_state.informe:
-        st.subheader("📌 Informe")
-        st.write(st.session_state.informe)
+    if st.session_state.report_text:
+        st.markdown("### 📌 Informe")
+        st.write(st.session_state.report_text)
+
+        st.download_button(
+            "Descargar informe (.txt)",
+            data=st.session_state.report_text.encode("utf-8"),
+            file_name=f"informe_{datetime.now().strftime('%Y%m%d_%H%M')}.txt",
+            mime="text/plain",
+        )
 
 with colB:
-    st.subheader("Preguntas rápidas (IA)")
-    preguntas_guiadas = [
-        "¿Qué revisar primero y por qué?",
-        "Top 3 desviaciones desfavorables por impacto y acción recomendada",
-        "¿Qué outliers hay y cómo validarlos?",
-        "¿Qué datos faltan para confirmar las hipótesis principales?",
-        "¿Qué recortes/ajustes propondrías sin afectar operación?"
+    st.subheader("Preguntas guiadas (Q&A)")
+
+    preguntas = [
+        "¿Qué revisar primero?",
+        "¿Qué desviación es más crítica y por qué?",
+        "¿Qué desviaciones pueden estar afectando a la rentabilidad a corto plazo?",
+        "¿Qué dato adicional necesito para explicar mejor la caída/subida?",
+        "Propón 3 acciones de control para el mes que viene (sin inventar causas).",
     ]
-    pq = st.selectbox("Selecciona una pregunta", preguntas_guiadas, index=0)
-    if st.button("Responder", key="qa_btn"):
-        contexto = result.contexto_texto
-        if comparativo_df is not None:
-            contexto += "\n\nComparativo vs mes anterior (resumen):\n" + comparativo_df.head(10).to_string(index=False)
 
-        prompt = qa_prompt(pq, contexto)
+    selected = st.selectbox("Selecciona una pregunta", preguntas)
+    custom = st.text_input("O escribe una pregunta libre (opcional)", value="", placeholder="Ej.: ¿Es preocupante que Marketing haya subido tanto?")
+
+    pregunta_final = custom.strip() if custom.strip() else selected
+
+    if st.button("Responder", use_container_width=True):
         try:
-            ans = call_llm(client, model, prompt)
-            st.session_state.qa_history.append((pq, ans))
+            client = get_openai_client()
+            prompt = qa_prompt(tabla_texto, pregunta_final)
+            with st.spinner("Pensando…"):
+                resp = client.chat.completions.create(
+                    model=model,
+                    messages=[{"role": "user", "content": prompt}],
+                    temperature=0.2,
+                )
+            st.session_state.qa_answer = resp.choices[0].message.content.strip()
         except Exception as e:
-            st.error(f"Error en Q&A: {e}")
+            st.error(f"No se pudo responder: {e}")
 
-    if st.session_state.qa_history:
-        st.markdown("**Historial Q&A**")
-        for q, a in st.session_state.qa_history[-5:]:
-            st.markdown(f"**Q:** {q}")
-            st.write(a)
-
-st.divider()
-
-
-# --------------------
-# 7) Descargas profesionales (Excel + PDF)
-# --------------------
-st.header("7) Descargas")
-
-# Excel con pestañas
-sheets = {
-    "Raw_normalizado": result.df_raw,
-    "Calculado": result.df_calc,
-    "Relevantes": result.df_relevante,
-    "Auditoria": result.auditoria_df,
-}
-if comparativo_df is not None:
-    sheets["Comparativo"] = comparativo_df
-
-excel_bytes = build_excel_bytes(sheets)
-st.download_button(
-    "Descargar resultados (Excel)",
-    data=excel_bytes,
-    file_name="copiloto_financiero_resultados.xlsx",
-    mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
-)
-
-# PDF del informe (si existe)
-if st.session_state.informe:
-    today = datetime.now().strftime("%Y-%m-%d")
-    subtitle = f"Generado: {today} | Modelo: {model} | Relevantes: {k.n_relevantes}"
-    pdf_bytes = build_pdf_bytes(
-        title="Informe Ejecutivo - Copiloto Financiero",
-        subtitle=subtitle,
-        body_text=st.session_state.informe
-    )
-    st.download_button(
-        "Descargar informe (PDF)",
-        data=pdf_bytes,
-        file_name="informe_ejecutivo.pdf",
-        mime="application/pdf"
-    )
-else:
-    st.info("Genera el informe con IA para habilitar la descarga en PDF.")
-
-
-st.caption("Recomendación: no subas ni guardes nunca la API key en GitHub. Usa Secrets de Streamlit Cloud.")
+    if st.session_state.qa_answer:
+        st.markdown("### Respuesta")
+        st.write(st.session_state.qa_answer)
 
 
 
