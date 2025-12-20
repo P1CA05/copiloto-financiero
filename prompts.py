@@ -1,41 +1,52 @@
-def informe_ejecutivo_prompt(contexto: str) -> str:
+# prompts.py
+from __future__ import annotations
+
+
+def resumen_ejecutivo_prompt(tabla: str) -> str:
     return f"""
 Actúa como un controller financiero senior especializado en pymes.
 
 Objetivo:
-Generar un informe ejecutivo profesional para dirección (no técnico), basado solo en los datos aportados.
-
-Reglas:
-- No inventes cifras ni causas.
-- Si propones una causa, indícala como hipótesis.
-- Si faltan datos, especifica exactamente cuáles y para qué sirven.
-- Enfócate en decisiones y próximos pasos.
-
-Estructura obligatoria:
-1) Resumen ejecutivo (máximo 6 bullets, prioriza por impacto)
-2) Principales drivers (Top 3-5 cuentas y por qué importan)
-3) Riesgos y recomendaciones (acciones concretas)
-4) Datos faltantes / evidencias a solicitar (checklist breve)
-
-Contexto y datos:
-{contexto}
-""".strip()
-
-
-def qa_prompt(pregunta: str, contexto: str) -> str:
-    return f"""
-Actúa como un controller financiero senior. Responde de forma breve y accionable.
-
-Reglas:
-- Usa los números del contexto.
-- Si no se puede responder con el contexto, dilo y pide el dato exacto.
-
-Pregunta:
-{pregunta}
+Explicar a dirección las desviaciones presupuestarias más relevantes del mes, de forma clara y accionable.
 
 Contexto:
-{contexto}
+Se te proporciona una tabla con desviaciones ya calculadas y seleccionadas como relevantes.
+
+Reglas críticas:
+- No inventes cifras: usa solo los datos de la tabla.
+- No inventes causas. Si propones una causa, debe marcarse explícitamente como hipótesis.
+- Si faltan datos para concluir, dilo explícitamente.
+- Mantén un lenguaje no técnico, orientado a dirección.
+
+Formato:
+Devuelve un resumen ejecutivo en máximo 5 bullets.
+Cada bullet debe incluir:
+(1) qué pasó (con cifra),
+(2) por qué importa (impacto),
+(3) qué revisar (próximo paso).
+
+Tabla:
+{tabla}
 """.strip()
+
+
+def qa_prompt(tabla: str, pregunta: str) -> str:
+    return f"""
+Actúa como un controller financiero senior.
+
+Reglas:
+- No inventes datos ni causas.
+- Si planteas una explicación, márcala como HIPÓTESIS.
+- Responde en 6-10 líneas máximo, tono profesional y directo.
+- Si falta información, indica qué dato faltaría para confirmarlo.
+
+Tabla (desviaciones relevantes):
+{tabla}
+
+Pregunta del usuario:
+{pregunta}
+""".strip()
+
 
 
 
