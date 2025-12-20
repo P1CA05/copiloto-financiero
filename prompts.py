@@ -1,46 +1,41 @@
-def resumen_ejecutivo_prompt(tabla: str) -> str:
+def informe_ejecutivo_prompt(contexto: str) -> str:
     return f"""
 Actúa como un controller financiero senior especializado en pymes.
 
 Objetivo:
-Explicar a dirección las desviaciones presupuestarias más relevantes del mes.
+Generar un informe ejecutivo profesional para dirección (no técnico), basado solo en los datos aportados.
 
-Contexto:
-Se te proporciona una tabla con desviaciones ya calculadas y seleccionadas como relevantes.
-
-Límites:
+Reglas:
 - No inventes cifras ni causas.
-- Si una causa es una hipótesis, indícalo.
-- Si faltan datos, dilo explícitamente.
-- Sé claro, directo y orientado a acción.
+- Si propones una causa, indícala como hipótesis.
+- Si faltan datos, especifica exactamente cuáles y para qué sirven.
+- Enfócate en decisiones y próximos pasos.
 
-Formato:
-Devuelve un resumen ejecutivo con un título y máximo 5 bullets claros, lenguaje no técnico.
-Incluye, si aplica, 1-2 acciones recomendadas y qué dato falta para confirmar hipótesis.
+Estructura obligatoria:
+1) Resumen ejecutivo (máximo 6 bullets, prioriza por impacto)
+2) Principales drivers (Top 3-5 cuentas y por qué importan)
+3) Riesgos y recomendaciones (acciones concretas)
+4) Datos faltantes / evidencias a solicitar (checklist breve)
 
-Datos (tabla):
-{tabla}
+Contexto y datos:
+{contexto}
 """.strip()
 
 
-def respuesta_pregunta_prompt(pregunta: str, tabla: str) -> str:
+def qa_prompt(pregunta: str, contexto: str) -> str:
     return f"""
-Actúa como un controller financiero senior especializado en pymes.
-
-Dispones de una tabla con desviaciones presupuestarias relevantes (ya filtradas).
-Responde a la pregunta con rigor y sin inventar datos.
+Actúa como un controller financiero senior. Responde de forma breve y accionable.
 
 Reglas:
-- Si la tabla no permite responder, dilo y pide el dato exacto que falta.
-- Si propones una causa, márcala como hipótesis.
-- Usa cifras concretas de la tabla cuando puedas.
-- Respuesta breve y útil para dirección.
+- Usa los números del contexto.
+- Si no se puede responder con el contexto, dilo y pide el dato exacto.
 
 Pregunta:
 {pregunta}
 
-Tabla:
-{tabla}
+Contexto:
+{contexto}
 """.strip()
+
 
 
