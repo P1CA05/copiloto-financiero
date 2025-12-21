@@ -1,100 +1,63 @@
 from __future__ import annotations
 
-import io
-from datetime import datetime
+from io import BytesIO
 from typing import Dict, Optional
 
 import pandas as pd
-from reportlab.lib.pagesizes import A4
-from reportlab.lib.units import cm
-from reportlab.lib.styles import getSampleStyleSheet
-from reportlab.platypus import SimpleDocTemplate, Paragraph, Spacer, Table, TableStyle
-from reportlab.lib import colors
 
 
-def df_to_table(df: pd.DataFrame, max_rows: int = 15) -> Table:
-    df2 = df.copy().head(max_rows)
-    data = [list(df2.columns)] + df2.astype(str).values.tolist()
-    t = Table(data, hAlign="LEFT")
-    t.setStyle(TableStyle([
-        ("BACKGROUND", (0, 0), (-1, 0), colors.HexColor("#1f2937")),
-        ("TEXTCOLOR", (0, 0), (-1, 0), colors.white),
-        ("GRID", (0, 0), (-1, -1), 0.25, colors.HexColor("#374151")),
-        ("FONTNAME", (0, 0), (-1, 0), "Helvetica-Bold"),
-        ("FONTSIZE", (0, 0), (-1, -1), 8),
-        ("ROWBACKGROUNDS", (0, 1), (-1, -1), [colors.HexColor("#0b1220"), colors.HexColor("#111827")]),
-        ("TEXTCOLOR", (0, 1), (-1, -1), colors.HexColor("#e5e7eb")),
-        ("LEFTPADDING", (0, 0), (-1, -1), 6),
-        ("RIGHTPADDING", (0, 0), (-1, -1), 6),
-        ("TOPPADDING", (0, 0), (-1, -1), 4),
-        ("BOTTOMPADDING", (0, 0), (-1, -1), 4),
-    ]))
-    return t
+def df_to_excel_bytes(sheets: Dict[str, pd.DataFrame]) -> bytes:
+    bio = BytesIO()
+    with pd.ExcelWriter(bio, engine="xlsxwriter") as writer:
+        for name, df in sheets.items():
+            df.to_excel(writer, sheet_name=name[:31], index=False)
+    return bio.getvalue()
 
 
-def build_pdf_report(
-    titulo: str,
-    informe_md: str,
-    top_df: Optional[pd.DataFrame] = None,
-    relevantes_df: Optional[pd.DataFrame] = None,
-    alertas_texto: Optional[str] = None,
-) -> bytes:
-    buffer = io.BytesIO()
-    doc = SimpleDocTemplate(
-        buffer,
-        pagesize=A4,
-        leftMargin=1.5 * cm,
-        rightMargin=1.5 * cm,
-        topMargin=1.5 * cm,
-        bottomMargin=1.5 * cm,
-        title=titulo,
-    )
+def build_report_markdown(
+    df_input: pd.DataFrame,
+    df_calc: pd.DataFrame,
+    df_relevant: pd.DataFrame,
+    ai_report: str,
+    ratios_md: str,
+    criterios: Dict,
+) -> str:
+    md = []
+    md.append("# Copiloto Financiero — Informe")
+    md.append("")
+    md.append("## 1) Criterios")
+    md.append(f"- Umbral impacto (€): **{criterios.get('impacto')}**")
+    md.append(f"- Umbral Var%: **{criterios.get('var_pct')}**")
+    md.append("")
 
-    styles = getSampleStyleSheet()
-    style_title = styles["Title"]
-    style_body = styles["BodyText"]
+    md.append("## 2) Ratios / KPIs (si hay documentos adicionales)")
+    md.append(ratios_md or "No disponible.")
+    md.append("")
 
-    story = []
-    story.append(Paragraph(titulo, style_title))
-    story.append(Paragraph(datetime.now().strftime("Generado el %d/%m/%Y %H:%M"), style_body))
-    story.append(Spacer(1, 12))
+    md.append("## 3) Vista previa de datos (primeras filas)")
+    md.append(df_input.head(10).to_markdown(index=False))
+    md.append("")
 
-    if alertas_texto:
-        story.append(Paragraph("<b>Alertas y patrones</b>", style_body))
-        story.append(Paragraph(alertas_texto.replace("\n", "<br/>"), style_body))
-        story.append(Spacer(1, 12))
+    md.append("## 4) Desviaciones calculadas (preview)")
+    md.append(df_calc.head(10).to_markdown(index=False))
+    md.append("")
 
-    if top_df is not None and not top_df.empty:
-        story.append(Paragraph("<b>Top desviaciones</b>", style_body))
-        story.append(Spacer(1, 6))
-        story.append(df_to_table(top_df, max_rows=10))
-        story.append(Spacer(1, 12))
+    md.append("## 5) Filas relevantes")
+    if df_relevant.empty:
+        md.append("_No hay filas relevantes con los criterios actuales._")
+    else:
+        md.append(df_relevant.to_markdown(index=False))
+    md.append("")
 
-    if relevantes_df is not None and not relevantes_df.empty:
-        story.append(Paragraph("<b>Filas relevantes</b>", style_body))
-        story.append(Spacer(1, 6))
-        story.append(df_to_table(relevantes_df, max_rows=15))
-        story.append(Spacer(1, 12))
+    md.append("## 6) Informe ejecutivo (IA)")
+    md.append(ai_report.strip() if ai_report else "_No generado._")
+    md.append("")
 
-    story.append(Paragraph("<b>Informe (IA)</b>", style_body))
-    story.append(Spacer(1, 6))
-
-    # Informe: convertimos a párrafos simples
-    for line in informe_md.splitlines():
-        line = line.strip()
-        if not line:
-            story.append(Spacer(1, 6))
-            continue
-        safe = line.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
-        story.append(Paragraph(safe, style_body))
-
-    doc.build(story)
-    pdf = buffer.getvalue()
-    buffer.close()
-    return pdf
+    return "\n".join(md)
 
 
-def build_txt_report(informe: str) -> bytes:
-    return informe.encode("utf-8")
+def to_txt_bytes(text: str) -> bytes:
+    return text.encode("utf-8")
+
 
 
