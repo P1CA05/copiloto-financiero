@@ -1,77 +1,61 @@
-from __future__ import annotations
-
-from typing import Dict, Optional
-
-
-def resumen_ejecutivo_prompt(tabla: str, contexto: Optional[Dict] = None) -> str:
-    """
-    tabla: texto tabular con columnas Cuenta, Presupuesto, Real, Var€, Var%, Impacto (idealmente).
-    contexto: dict opcional con info (periodo, moneda, criterios, ratios).
-    """
-    contexto = contexto or {}
-
-    criterios = contexto.get("criterios", {})
-    ratios_md = contexto.get("ratios_md", "")
-
-    prompt = f"""
+def resumen_ejecutivo_prompt(tabla: str, kpis_texto: str) -> str:
+    return f"""
 Actúa como un controller financiero senior especializado en pymes.
 
 Objetivo:
-Explicar a dirección las desviaciones presupuestarias más relevantes del mes de forma ejecutiva y accionable.
+Explicar a dirección las desviaciones presupuestarias más relevantes del mes.
 
-Reglas estrictas:
-- No inventes cifras.
-- No inventes causas como si fueran hechos: si propones una causa, debe quedar como hipótesis ("posible", "podría", "a validar").
-- Si faltan datos para concluir, dilo explícitamente.
-- No uses lenguaje excesivamente técnico.
+Contexto:
+- Se te proporciona una tabla con desviaciones ya calculadas y seleccionadas como relevantes.
+- También tienes KPIs agregados del total.
+
+Límites:
+- No inventes cifras ni causas.
+- Si mencionas causas, exprésalas como hipótesis o “posibles explicaciones” sin asegurar.
+- Si faltan datos, dilo explícitamente.
+- Mantén lenguaje no técnico, directo y orientado a decisión.
+
+Formato de salida (OBLIGATORIO):
+1) Un título breve.
+2) Máximo 5 bullets, cada bullet con: (Cuenta) + (dato clave) + (implicación).
+3) “Siguientes pasos” con 3 acciones concretas y verificables.
+
+KPIs:
+{kpis_texto}
+
+Tabla (relevantes):
+{tabla}
+""".strip()
+
+
+def qa_controller_prompt(contexto: str, pregunta: str) -> str:
+    return f"""
+Eres un controller financiero. Responde con rigor y sin inventar.
+Si no hay datos suficientes, di qué falta y sugiere cómo conseguirlo.
 
 Contexto disponible:
-- Criterios de relevancia: {criterios}
-- Ratios/KPIs (si existen): 
-{ratios_md}
+{contexto}
 
-Datos (desviaciones relevantes):
-{tabla}
-
-Formato de salida (obligatorio):
-1) Título corto (1 línea)
-2) Máximo 6 bullets con:
-   - Qué ha pasado (con cifra)
-   - Qué implica (impacto operativo o financiero)
-   - Qué revisar / siguiente paso (acción concreta)
-3) Cierra con "Datos adicionales recomendados" (máx 3 puntos) indicando qué documento/variable pedirías para confirmar hipótesis.
-"""
-    return prompt.strip()
-
-
-def qa_prompt(pregunta: str, tabla: str, contexto: Optional[Dict] = None) -> str:
-    contexto = contexto or {}
-    criterios = contexto.get("criterios", {})
-    ratios_md = contexto.get("ratios_md", "")
-
-    prompt = f"""
-Eres un controller financiero senior. Responde con claridad y concisión.
-
-Reglas:
-- No inventes cifras ni hechos.
-- Si no se puede responder con la información dada, di qué falta.
-- Si das causas, deben ser hipótesis.
-
-Criterios: {criterios}
-Ratios/KPIs (si existen):
-{ratios_md}
-
-Tabla de desviaciones relevantes:
-{tabla}
-
-Pregunta del usuario:
+Pregunta:
 {pregunta}
 
-Formato:
-- Respuesta en 5-10 líneas
-- Luego: "Para confirmarlo, revisaría:" con 2-4 puntos.
-"""
-    return prompt.strip()
+Devuelve:
+- Respuesta en 6-10 líneas.
+- Si procede: 3 métricas o comprobaciones a revisar.
+""".strip()
+
+
+def recomendaciones_producto_prompt(contexto: str) -> str:
+    return f"""
+Actúa como consultor de control de gestión. A partir del contexto, propone mejoras de valor para una pyme.
+
+Contexto:
+{contexto}
+
+Devuelve:
+- 8 mejoras priorizadas (P1 a P3), cada una con: qué aporta, qué datos requiere, y esfuerzo (Bajo/Medio/Alto).
+- No inventes datos de la empresa.
+""".strip()
 
 
 
