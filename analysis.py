@@ -1,231 +1,256 @@
 from __future__ import annotations
 
-import io
 import re
 from dataclasses import dataclass
-from typing import Dict, Optional, Tuple, List
+from typing import Dict, List, Optional, Tuple
 
 import numpy as np
 import pandas as pd
 
 
-REQUIRED_MAIN = {"Cuenta", "Presupuesto", "Real"}
+# ---------------------------
+# Helpers de normalización
+# ---------------------------
+def _clean_col(col: str) -> str:
+    col = str(col).strip().lower()
+    col = re.sub(r"\s+", " ", col)
+    col = col.replace("€", "").replace("%", "pct")
+    col = col.replace("á", "a").replace("é", "e").replace("í", "i").replace("ó", "o").replace("ú", "u")
+    col = col.replace("ñ", "n")
+    col = re.sub(r"[^a-z0-9_ ]+", "", col)
+    col = col.replace(" ", "_")
+    return col
 
 
-def _standardize_colname(c: str) -> str:
-    c = str(c).strip()
-    c = re.sub(r"\s+", " ", c)
-    return c
-
-
-def _coerce_numeric(series: pd.Series) -> pd.Series:
-    # Acepta 1.234,56 o 1234.56; quita símbolos
-    s = series.astype(str).str.replace(r"[^\d,\.\-]", "", regex=True).str.strip()
-    # Heurística: si hay coma y punto, asumimos coma decimal si el último separador es coma
-    def parse_one(x: str) -> float:
-        if x in ("", "nan", "None"):
-            return np.nan
-        if "," in x and "." in x:
-            # decide por último separador
-            if x.rfind(",") > x.rfind("."):
-                x = x.replace(".", "").replace(",", ".")
-            else:
-                x = x.replace(",", "")
-        else:
-            # si solo coma, coma decimal
-            if "," in x and "." not in x:
-                x = x.replace(",", ".")
-        try:
-            return float(x)
-        except Exception:
-            return np.nan
-
-    return s.map(parse_one)
-
-
-def load_excel(file_bytes: bytes, sheet_name: Optional[str] = None) -> pd.DataFrame:
-    bio = io.BytesIO(file_bytes)
-    df = pd.read_excel(bio, sheet_name=sheet_name)
-    df.columns = [_standardize_colname(c) for c in df.columns]
+def normalize_columns(df: pd.DataFrame) -> pd.DataFrame:
+    df = df.copy()
+    df.columns = [_clean_col(c) for c in df.columns]
     return df
 
 
-def normalize_main_df(df: pd.DataFrame) -> Tuple[pd.DataFrame, List[str]]:
+def _to_number(series: pd.Series) -> pd.Series:
+    # Acepta formatos tipo "12.345,67" o "12,345.67"
+    s = series.astype(str).str.strip()
+    s = s.replace({"": np.nan, "None": np.nan, "nan": np.nan})
+
+    s = s.str.replace(r"[ €]", "", regex=True)
+
+    # Si hay coma como decimal (y puntos como miles): 12.345,67 -> 12345.67
+    s = s.str.replace(r"\.(?=\d{3}(\D|$))", "", regex=True)
+    s = s.str.replace(",", ".", regex=False)
+
+    return pd.to_numeric(s, errors="coerce")
+
+
+# ---------------------------
+# Mapeo automático de columnas
+# ---------------------------
+DEFAULT_SYNONYMS = {
+    "cuenta": ["cuenta", "concepto", "partida", "categoria", "nombre_cuenta", "descripcion", "desc"],
+    "presupuesto": ["presupuesto", "budget", "previsto", "plan", "planificado", "budget_eur"],
+    "real": ["real", "actual", "ejecutado", "gasto_real", "importe_real", "actual_eur"],
+}
+
+OPTIONAL_SYNONYMS = {
+    "fecha": ["fecha", "date"],
+    "centro_coste": ["centro_coste", "centro_de_coste", "cc", "cost_center"],
+    "departamento": ["departamento", "area", "depto"],
+    "mes": ["mes", "month"],
+    "moneda": ["moneda", "currency"],
+}
+
+
+def auto_map_columns(df: pd.DataFrame, required: List[str] = None) -> Dict[str, str]:
     """
-    Espera columnas mínimas: Cuenta, Presupuesto, Real.
-    Acepta variaciones típicas y normaliza.
+    Devuelve un mapping lógico->columna_df.
+    required por defecto: ["cuenta","presupuesto","real"].
     """
-    warnings = []
-    df = df.copy()
-    df.columns = [_standardize_colname(c) for c in df.columns]
+    if required is None:
+        required = ["cuenta", "presupuesto", "real"]
 
-    # aliases
-    rename_map = {}
-    for c in df.columns:
-        lc = c.lower()
-        if lc in ("cuenta", "partida", "concepto", "descripcion", "descripción"):
-            rename_map[c] = "Cuenta"
-        elif lc in ("presupuesto", "budget", "plan", "planificado"):
-            rename_map[c] = "Presupuesto"
-        elif lc in ("real", "actual", "ejecutado", "gasto real", "importe real"):
-            rename_map[c] = "Real"
-        elif lc in ("centro", "centro de coste", "centro de costo", "departamento", "area", "área"):
-            rename_map[c] = "Centro"
+    cols = list(df.columns)
+    mapping: Dict[str, str] = {}
 
-    df = df.rename(columns=rename_map)
-
-    missing = REQUIRED_MAIN - set(df.columns)
-    if missing:
-        raise ValueError(f"Faltan columnas obligatorias en el Excel principal: {sorted(missing)}")
-
-    df["Cuenta"] = df["Cuenta"].astype(str).str.strip()
-    df["Presupuesto"] = _coerce_numeric(df["Presupuesto"])
-    df["Real"] = _coerce_numeric(df["Real"])
-
-    # Limpieza
-    before = len(df)
-    df = df.dropna(subset=["Cuenta"]).copy()
-    df = df[df["Cuenta"].astype(str).str.strip() != ""].copy()
-    after = len(df)
-    if after < before:
-        warnings.append(f"Se eliminaron {before-after} filas sin 'Cuenta'.")
-
-    # Nulos numéricos
-    if df["Presupuesto"].isna().any() or df["Real"].isna().any():
-        warnings.append("Hay valores no numéricos o vacíos en Presupuesto/Real (se interpretan como NaN).")
-
-    return df, warnings
-
-
-def compute_variances(df: pd.DataFrame) -> pd.DataFrame:
-    out = df.copy()
-    out["Var€"] = out["Real"] - out["Presupuesto"]
-    out["Var%"] = np.where(out["Presupuesto"].fillna(0) == 0, np.nan, out["Var€"] / out["Presupuesto"])
-    out["Impacto"] = out["Var€"].abs()
-    return out
-
-
-def filter_relevant(df_var: pd.DataFrame, umbral_impacto: float, umbral_var_pct: float) -> pd.DataFrame:
-    out = df_var.copy()
-    cond = (out["Impacto"] >= float(umbral_impacto)) | (out["Var%"].abs() >= float(umbral_var_pct))
-    out = out[cond].sort_values("Impacto", ascending=False)
-    return out
-
-
-def top_drivers(df_relev: pd.DataFrame, top_n: int = 8) -> pd.DataFrame:
-    return df_relev.sort_values("Impacto", ascending=False).head(top_n).copy()
-
-
-def concentration_8020(df_relev: pd.DataFrame) -> Dict[str, object]:
-    if df_relev.empty:
-        return {"pct_impacto_top": 0.0, "n_top": 0, "n_total": 0}
-    total = df_relev["Impacto"].sum()
-    df_sorted = df_relev.sort_values("Impacto", ascending=False).copy()
-    df_sorted["cum"] = df_sorted["Impacto"].cumsum()
-    df_sorted["cum_pct"] = df_sorted["cum"] / total
-    # mínimo n para llegar a 80%
-    n_top = int((df_sorted["cum_pct"] <= 0.80).sum())
-    n_top = max(n_top, 1)
-    pct = float(df_sorted.iloc[n_top-1]["cum_pct"])
-    return {"pct_impacto_top": pct, "n_top": n_top, "n_total": int(len(df_relev))}
-
-
-def detect_recurrence_from_history(
-    df_history: pd.DataFrame,
-    umbral_impacto: float,
-    umbral_var_pct: float,
-    min_repeats: int = 2,
-) -> pd.DataFrame:
-    """
-    Espera df_history con columnas: Periodo, Cuenta, Presupuesto, Real
-    Devuelve cuentas con repetición de desviación fuera de tolerancia.
-    """
-    df = df_history.copy()
-    df.columns = [_standardize_colname(c) for c in df.columns]
-
-    # Normalizar
-    rename_map = {}
-    for c in df.columns:
-        lc = c.lower()
-        if lc in ("periodo", "período", "mes", "month", "fecha"):
-            rename_map[c] = "Periodo"
-        elif lc in ("cuenta", "partida", "concepto", "descripcion", "descripción"):
-            rename_map[c] = "Cuenta"
-        elif lc in ("presupuesto", "budget", "plan"):
-            rename_map[c] = "Presupuesto"
-        elif lc in ("real", "actual", "ejecutado"):
-            rename_map[c] = "Real"
-        elif lc in ("centro", "centro de coste", "departamento", "area", "área"):
-            rename_map[c] = "Centro"
-
-    df = df.rename(columns=rename_map)
-
-    required = {"Periodo", "Cuenta", "Presupuesto", "Real"}
-    missing = required - set(df.columns)
-    if missing:
-        raise ValueError(f"Histórico: faltan columnas obligatorias: {sorted(missing)}")
-
-    df["Cuenta"] = df["Cuenta"].astype(str).str.strip()
-    df["Presupuesto"] = _coerce_numeric(df["Presupuesto"])
-    df["Real"] = _coerce_numeric(df["Real"])
-
-    dfv = compute_variances(df)
-    rel = filter_relevant(dfv, umbral_impacto, umbral_var_pct)
-
-    if rel.empty:
-        return rel
-
-    # Cuentas repetidas
-    grp = rel.groupby("Cuenta").agg(
-        repeticiones=("Periodo", "nunique"),
-        impacto_medio=("Impacto", "mean"),
-        impacto_max=("Impacto", "max"),
-    ).reset_index()
-
-    grp = grp[grp["repeticiones"] >= int(min_repeats)].sort_values(
-        ["repeticiones", "impacto_max"], ascending=False
-    )
-    return grp
-
-
-def heatmap_by_centro(df_var: pd.DataFrame) -> Optional[pd.DataFrame]:
-    if "Centro" not in df_var.columns:
+    def find_match(target: str, synonyms: List[str]) -> Optional[str]:
+        for syn in synonyms:
+            if syn in cols:
+                return syn
+        # match parcial
+        for c in cols:
+            for syn in synonyms:
+                if syn in c:
+                    return c
         return None
-    pivot = df_var.pivot_table(
-        index="Centro",
-        values="Var€",
-        aggfunc="sum",
-        fill_value=0.0
-    ).sort_values("Var€", ascending=True)
-    return pivot
+
+    for key in required:
+        m = find_match(key, DEFAULT_SYNONYMS.get(key, [key]))
+        if m:
+            mapping[key] = m
+
+    # opcionales
+    for key, syns in OPTIONAL_SYNONYMS.items():
+        m = find_match(key, syns)
+        if m:
+            mapping[key] = m
+
+    return mapping
 
 
 @dataclass
-class DataQuality:
+class ValidationResult:
+    ok: bool
+    errors: List[str]
     warnings: List[str]
-    notes: List[str]
+    df: Optional[pd.DataFrame] = None
+    mapping: Optional[Dict[str, str]] = None
 
 
-def build_data_quality(df_main: pd.DataFrame, df_var: pd.DataFrame) -> DataQuality:
-    warnings = []
-    notes = []
+def validate_and_clean(df: pd.DataFrame, mapping: Dict[str, str]) -> ValidationResult:
+    errors: List[str] = []
+    warnings: List[str] = []
 
-    if df_main["Presupuesto"].isna().mean() > 0:
-        warnings.append("Hay importes de Presupuesto vacíos o no numéricos.")
-    if df_main["Real"].isna().mean() > 0:
-        warnings.append("Hay importes de Real vacíos o no numéricos.")
+    required = ["cuenta", "presupuesto", "real"]
+    for r in required:
+        if r not in mapping:
+            errors.append(f"Falta mapear la columna requerida: '{r}'. Columnas disponibles: {list(df.columns)}")
 
-    n_zero_budget = int((df_main["Presupuesto"].fillna(0) == 0).sum())
-    if n_zero_budget > 0:
-        notes.append(f"{n_zero_budget} filas tienen Presupuesto = 0 (Var% puede no ser interpretable).")
+    if errors:
+        return ValidationResult(ok=False, errors=errors, warnings=warnings)
 
-    if "Centro" in df_main.columns:
-        notes.append("Se detectó columna 'Centro' (se habilitan vistas por centro de coste/departamento).")
+    d = df.copy()
 
-    if df_var.empty:
-        warnings.append("No se han podido calcular desviaciones (dataset vacío).")
+    # Renombramos a estándar
+    rename = {mapping["cuenta"]: "Cuenta", mapping["presupuesto"]: "Presupuesto", mapping["real"]: "Real"}
+    d = d.rename(columns=rename)
 
-    return DataQuality(warnings=warnings, notes=notes)
+    # Limpieza de textos
+    d["Cuenta"] = d["Cuenta"].astype(str).str.strip()
+
+    # Números
+    d["Presupuesto"] = _to_number(d["Presupuesto"])
+    d["Real"] = _to_number(d["Real"])
+
+    # Validaciones
+    if d["Cuenta"].isna().all():
+        errors.append("La columna Cuenta está vacía.")
+    if d["Presupuesto"].isna().all():
+        errors.append("No se han podido leer importes numéricos en Presupuesto.")
+    if d["Real"].isna().all():
+        errors.append("No se han podido leer importes numéricos en Real.")
+
+    # Filas vacías
+    before = len(d)
+    d = d.dropna(subset=["Cuenta"], how="all")
+    after = len(d)
+    if after < before:
+        warnings.append(f"Se han eliminado {before - after} filas sin 'Cuenta'.")
+
+    # Reemplazo NaN numéricos por 0 (más estable para cálculos)
+    na_budget = int(d["Presupuesto"].isna().sum())
+    na_real = int(d["Real"].isna().sum())
+    if na_budget > 0 or na_real > 0:
+        warnings.append(f"Se han rellenado NaN numéricos con 0 (Presupuesto NaN={na_budget}, Real NaN={na_real}).")
+        d["Presupuesto"] = d["Presupuesto"].fillna(0)
+        d["Real"] = d["Real"].fillna(0)
+
+    return ValidationResult(ok=(len(errors) == 0), errors=errors, warnings=warnings, df=d, mapping=mapping)
+
+
+# ---------------------------
+# Cálculo de desviaciones
+# ---------------------------
+def compute_variances(df: pd.DataFrame) -> pd.DataFrame:
+    d = df.copy()
+    d["Var€"] = d["Real"] - d["Presupuesto"]
+
+    # Evitar división por 0
+    denom = d["Presupuesto"].replace(0, np.nan)
+    d["Var%"] = d["Var€"] / denom
+    d["Var%"] = d["Var%"].replace([np.inf, -np.inf], np.nan).fillna(0)
+
+    d["Impacto"] = d["Var€"].abs()
+    return d
+
+
+def select_relevant(df: pd.DataFrame, impact_threshold: float, var_pct_threshold: float) -> pd.DataFrame:
+    d = df.copy()
+    cond = (d["Impacto"] >= float(impact_threshold)) | (d["Var%"].abs() >= float(var_pct_threshold))
+    out = d.loc[cond].copy()
+    out = out.sort_values(["Impacto"], ascending=False)
+    out.reset_index(drop=True, inplace=True)
+    return out
+
+
+# ---------------------------
+# KPIs / ratios (docs opcionales)
+# ---------------------------
+def compute_basic_ratios(pyg: Optional[pd.DataFrame] = None, balance: Optional[pd.DataFrame] = None) -> Dict[str, float]:
+    """
+    Ratios básicos si el usuario sube PyG y/o Balance en formato tabular.
+    Espera columnas típicas (flexible): cuenta/concepto + importe.
+    No fuerza: si no encuentra, simplemente no devuelve ese ratio.
+    """
+    ratios: Dict[str, float] = {}
+
+    def _find_amount(df_: pd.DataFrame, patterns: List[str]) -> Optional[float]:
+        if df_ is None or df_.empty:
+            return None
+        dfc = normalize_columns(df_)
+        # detectar columna de texto e importe
+        text_col = None
+        amt_col = None
+        for c in dfc.columns:
+            if any(k in c for k in ["cuenta", "concepto", "partida", "descripcion"]):
+                text_col = c
+            if any(k in c for k in ["importe", "amount", "valor", "saldo", "total"]):
+                amt_col = c
+        if text_col is None or amt_col is None:
+            return None
+        tmp = dfc[[text_col, amt_col]].copy()
+        tmp[amt_col] = _to_number(tmp[amt_col]).fillna(0)
+        txt = tmp[text_col].astype(str).str.lower()
+
+        for p in patterns:
+            mask = txt.str.contains(p, regex=False)
+            if mask.any():
+                return float(tmp.loc[mask, amt_col].sum())
+        return None
+
+    # PyG: ventas, coste ventas, resultado explotación
+    ventas = _find_amount(pyg, ["ventas", "ingresos", "cifra de negocios"])
+    cogs = _find_amount(pyg, ["coste de ventas", "consumos", "coste ventas"])
+    ebit = _find_amount(pyg, ["resultado de explotacion", "ebit", "resultado operativo"])
+
+    if ventas is not None and ventas != 0 and cogs is not None:
+        ratios["margen_bruto_pct"] = (ventas - cogs) / ventas
+    if ventas is not None and ventas != 0 and ebit is not None:
+        ratios["margen_ebit_pct"] = ebit / ventas
+
+    # Balance: activo corriente, pasivo corriente, deuda, patrimonio
+    ac = _find_amount(balance, ["activo corriente"])
+    pc = _find_amount(balance, ["pasivo corriente"])
+    deuda = _find_amount(balance, ["deuda", "pasivo no corriente", "deudas a largo plazo"])
+    patrimonio = _find_amount(balance, ["patrimonio neto", "fondos propios"])
+
+    if ac is not None and pc is not None and pc != 0:
+        ratios["liquidez_corriente"] = ac / pc
+    if deuda is not None and patrimonio is not None and patrimonio != 0:
+        ratios["deuda_sobre_patrimonio"] = deuda / patrimonio
+
+    return ratios
+
+
+def ratios_to_markdown(ratios: Dict[str, float]) -> str:
+    if not ratios:
+        return "No se han podido calcular ratios con los documentos adicionales (o no se han subido)."
+
+    lines = []
+    for k, v in ratios.items():
+        if "pct" in k:
+            lines.append(f"- **{k}**: {v:.2%}")
+        else:
+            lines.append(f"- **{k}**: {v:.2f}")
+    return "\n".join(lines)
 
 
 
