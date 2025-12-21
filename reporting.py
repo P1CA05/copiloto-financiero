@@ -1,63 +1,71 @@
 from __future__ import annotations
 
-from io import BytesIO
-from typing import Dict, Optional
+from datetime import datetime
+from typing import Dict
 
 import pandas as pd
 
 
-def df_to_excel_bytes(sheets: Dict[str, pd.DataFrame]) -> bytes:
-    bio = BytesIO()
-    with pd.ExcelWriter(bio, engine="xlsxwriter") as writer:
-        for name, df in sheets.items():
-            df.to_excel(writer, sheet_name=name[:31], index=False)
-    return bio.getvalue()
+def fmt_eur(x: float) -> str:
+    try:
+        return f"{x:,.0f} €".replace(",", "X").replace(".", ",").replace("X", ".")
+    except Exception:
+        return str(x)
 
 
-def build_report_markdown(
-    df_input: pd.DataFrame,
-    df_calc: pd.DataFrame,
+def fmt_pct(x: float) -> str:
+    try:
+        return f"{x*100:.1f}%".replace(".", ",")
+    except Exception:
+        return str(x)
+
+
+def kpis_to_text(kpis: Dict[str, float]) -> str:
+    total_pres = kpis.get("total_presupuesto", float("nan"))
+    total_real = kpis.get("total_real", float("nan"))
+    total_var = kpis.get("total_var_eur", float("nan"))
+    total_var_pct = kpis.get("total_var_pct", float("nan"))
+    num = int(kpis.get("num_filas", 0))
+    num_rel = int(kpis.get("num_relevantes", 0))
+
+    lines = [
+        f"- Total Presupuesto: {fmt_eur(total_pres)}",
+        f"- Total Real: {fmt_eur(total_real)}",
+        f"- Variación total: {fmt_eur(total_var)} ({fmt_pct(total_var_pct)})",
+        f"- Nº de partidas: {num} | Nº relevantes: {num_rel}",
+    ]
+    return "\n".join(lines)
+
+
+def build_downloadable_report(
+    ai_text: str,
     df_relevant: pd.DataFrame,
-    ai_report: str,
-    ratios_md: str,
-    criterios: Dict,
+    kpis_text: str,
 ) -> str:
-    md = []
-    md.append("# Copiloto Financiero — Informe")
-    md.append("")
-    md.append("## 1) Criterios")
-    md.append(f"- Umbral impacto (€): **{criterios.get('impacto')}**")
-    md.append(f"- Umbral Var%: **{criterios.get('var_pct')}**")
-    md.append("")
+    ts = datetime.now().strftime("%Y-%m-%d %H:%M")
+    table_md = df_relevant[["Cuenta", "Presupuesto", "Real", "Var€", "Var%", "Impacto"]].copy()
 
-    md.append("## 2) Ratios / KPIs (si hay documentos adicionales)")
-    md.append(ratios_md or "No disponible.")
-    md.append("")
+    # Redondeos “humanos”
+    table_md["Presupuesto"] = table_md["Presupuesto"].map(lambda x: f"{x:,.0f}")
+    table_md["Real"] = table_md["Real"].map(lambda x: f"{x:,.0f}")
+    table_md["Var€"] = table_md["Var€"].map(lambda x: f"{x:,.0f}")
+    table_md["Var%"] = table_md["Var%"].map(lambda x: f"{x:.4f}")
+    table_md["Impacto"] = table_md["Impacto"].map(lambda x: f"{x:,.0f}")
 
-    md.append("## 3) Vista previa de datos (primeras filas)")
-    md.append(df_input.head(10).to_markdown(index=False))
-    md.append("")
-
-    md.append("## 4) Desviaciones calculadas (preview)")
-    md.append(df_calc.head(10).to_markdown(index=False))
-    md.append("")
-
-    md.append("## 5) Filas relevantes")
-    if df_relevant.empty:
-        md.append("_No hay filas relevantes con los criterios actuales._")
-    else:
-        md.append(df_relevant.to_markdown(index=False))
-    md.append("")
-
-    md.append("## 6) Informe ejecutivo (IA)")
-    md.append(ai_report.strip() if ai_report else "_No generado._")
-    md.append("")
-
-    return "\n".join(md)
-
-
-def to_txt_bytes(text: str) -> bytes:
-    return text.encode("utf-8")
+    text = []
+    text.append("COPILOTO FINANCIERO - INFORME")
+    text.append(f"Generado: {ts}")
+    text.append("")
+    text.append("KPIs")
+    text.append(kpis_text)
+    text.append("")
+    text.append("INFORME (IA)")
+    text.append(ai_text.strip())
+    text.append("")
+    text.append("TABLA RELEVANTES (detalle)")
+    text.append(table_md.to_string(index=False))
+    text.append("")
+    return "\n".join(text)
 
 
 
