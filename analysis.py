@@ -1,6 +1,7 @@
 # analysis.py
 from __future__ import annotations
 
+import io
 from dataclasses import dataclass
 from typing import Dict, List, Optional, Tuple
 
@@ -10,131 +11,146 @@ import pandas as pd
 REQUIRED_CANONICAL = ["Cuenta", "Presupuesto", "Real"]
 
 
-def normalize_columns(cols: List[str]) -> List[str]:
-    """Normaliza nombres de columnas para facilitar mapeo automático."""
-    out = []
-    for c in cols:
-        c2 = str(c).strip()
-        c2 = c2.replace("\n", " ").replace("\t", " ")
-        c2 = " ".join(c2.split())
-        out.append(c2)
-    return out
+@dataclass
+class ColumnMapping:
+    cuenta: str
+    presupuesto: str
+    real: str
+
+
+def _normalize_colname(s: str) -> str:
+    s = str(s).strip().lower()
+    s = s.replace("\n", " ").replace("\t", " ")
+    s = " ".join(s.split())
+    return s
 
 
 def auto_map_columns(df: pd.DataFrame) -> Dict[str, str]:
     """
-    Intenta mapear columnas del Excel a las canónicas: Cuenta, Presupuesto, Real.
-    Devuelve dict canonical->original.
+    Intenta mapear columnas típicas a:
+      Cuenta, Presupuesto, Real
+    Devuelve dict canonical->original
     """
-    cols = normalize_columns(list(df.columns))
-    col_map = {c.lower(): orig for c, orig in zip(cols, df.columns)}
+    cols = list(df.columns)
+    norm_map = {_normalize_colname(c): c for c in cols}
 
-    def pick(candidates: List[str]) -> Optional[str]:
-        for cand in candidates:
-            if cand in col_map:
-                return col_map[cand]
+    def pick(cands: List[str]) -> Optional[str]:
+        for cand in cands:
+            if cand in norm_map:
+                return norm_map[cand]
         return None
 
     cuenta = pick(["cuenta", "concepto", "categoria", "categoría", "partida", "rubro", "item", "ítem"])
     presupuesto = pick(["presupuesto", "budget", "previsto", "plan", "planificado"])
-    real = pick(["real", "actual", "ejecutado", "gasto real", "importe real", "importe"])
+    real = pick(["real", "actual", "ejecutado", "importe", "importe real", "gasto", "gasto real"])
 
-    mapping = {}
-    if cuenta:
-        mapping["Cuenta"] = cuenta
-    if presupuesto:
-        mapping["Presupuesto"] = presupuesto
-    if real:
-        mapping["Real"] = real
-
-    return mapping
+    out = {}
+    if cuenta: out["Cuenta"] = cuenta
+    if presupuesto: out["Presupuesto"] = presupuesto
+    if real: out["Real"] = real
+    return out
 
 
-def validate_and_clean(df_raw: pd.DataFrame, mapping: Dict[str, str]) -> pd.DataFrame:
+def validate_mapping(df: pd.DataFrame, mapping: ColumnMapping) -> None:
+    for col in [mapping.cuenta, mapping.presupuesto, mapping.real]:
+        if col not in df.columns:
+            raise ValueError(f"La columna '{col}' no existe en el Excel. Columnas: {list(df.columns)}")
+
+
+def _to_number_series_es(s: pd.Series) -> pd.Series:
     """
-    Valida y limpia:
-    - renombra columnas a canónicas
-    - convierte Presupuesto/Real a numérico
-    - elimina filas sin datos
+    Convierte strings con formato ES (1.234,56 €) a float.
+    - Elimina símbolos y espacios
+    - Interpreta '.' como miles y ',' como decimal
     """
-    missing = [c for c in REQUIRED_CANONICAL if c not in mapping]
-    if missing:
-        raise ValueError(
-            f"Faltan columnas necesarias: {missing}. "
-            f"Columnas detectadas: {list(df_raw.columns)}. "
-            f"Solución: renombra en Excel o ajusta el mapeo."
-        )
+    x = s.astype(str).str.strip()
+    x = x.str.replace("€", "", regex=False).str.replace("$", "", regex=False)
+    x = x.str.replace(" ", "", regex=False)
 
-    df = df_raw.rename(columns={mapping[k]: k for k in mapping}).copy()
+    # Caso ES típico: 1.234,56 -> 1234.56
+    x = x.str.replace(".", "", regex=False)
+    x = x.str.replace(",", ".", regex=False)
 
-    # Keep only necessary columns (and preserve extras if you want later)
-    df = df[REQUIRED_CANONICAL].copy()
+    return pd.to_numeric(x, errors="coerce")
 
-    # Clean text
+
+def clean_dataframe(df_raw: pd.DataFrame, mapping: ColumnMapping) -> pd.DataFrame:
+    """
+    Devuelve DF con columnas canonical: Cuenta, Presupuesto, Real
+    Limpia NaNs y convierte numéricos.
+    """
+    validate_mapping(df_raw, mapping)
+
+    df = df_raw.rename(
+        columns={
+            mapping.cuenta: "Cuenta",
+            mapping.presupuesto: "Presupuesto",
+            mapping.real: "Real",
+        }
+    ).copy()
+
+    df = df[["Cuenta", "Presupuesto", "Real"]].copy()
     df["Cuenta"] = df["Cuenta"].astype(str).str.strip()
 
-    # Numeric conversion robust (commas, currency symbols)
-    for col in ["Presupuesto", "Real"]:
-        df[col] = (
-            df[col]
-            .astype(str)
-            .str.replace("€", "", regex=False)
-            .str.replace("$", "", regex=False)
-            .str.replace(".", "", regex=False)   # thousands sep in ES often "."
-            .str.replace(",", ".", regex=False)  # decimal comma -> dot
-            .str.strip()
-        )
-        df[col] = pd.to_numeric(df[col], errors="coerce")
+    df["Presupuesto"] = _to_number_series_es(df["Presupuesto"])
+    df["Real"] = _to_number_series_es(df["Real"])
 
     df = df.dropna(subset=["Cuenta", "Presupuesto", "Real"])
-    df = df[df["Cuenta"] != ""]
-    df = df.reset_index(drop=True)
-
+    df = df[df["Cuenta"] != ""].reset_index(drop=True)
     return df
 
 
 def compute_variances(df: pd.DataFrame) -> pd.DataFrame:
-    """Calcula Var€ y Var% y columnas auxiliares."""
+    """
+    Añade:
+      Var€ = Real - Presupuesto
+      Var% = Var€ / Presupuesto (safe)
+      Impacto = abs(Var€)
+    """
     out = df.copy()
     out["Var€"] = out["Real"] - out["Presupuesto"]
-    out["Var%"] = out["Var€"] / out["Presupuesto"].replace({0: pd.NA})
+    pres_safe = out["Presupuesto"].replace({0: pd.NA})
+    out["Var%"] = out["Var€"] / pres_safe
     out["Impacto"] = out["Var€"].abs()
     return out
 
 
 def filter_relevant(df_var: pd.DataFrame, impacto_umbral: float, var_pct_umbral: float) -> pd.DataFrame:
-    """Filtra filas relevantes por impacto absoluto o por var% absoluto."""
-    out = df_var.copy()
-    out = out[
-        (out["Impacto"] >= float(impacto_umbral)) |
-        (out["Var%"].abs() >= float(var_pct_umbral))
+    rel = df_var[
+        (df_var["Impacto"] >= float(impacto_umbral)) |
+        (df_var["Var%"].abs() >= float(var_pct_umbral))
     ].copy()
-    out = out.sort_values(["Impacto"], ascending=False).reset_index(drop=True)
-    return out
+
+    rel = rel.sort_values("Impacto", ascending=False).reset_index(drop=True)
+    return rel
 
 
-def kpi_summary(df_var: pd.DataFrame) -> Dict[str, float]:
-    """KPIs básicos para panel ejecutivo."""
+def kpis(df_var: pd.DataFrame) -> Dict[str, float]:
     total_pres = float(df_var["Presupuesto"].sum())
     total_real = float(df_var["Real"].sum())
-    total_var = float((df_var["Real"] - df_var["Presupuesto"]).sum())
+    total_var = float(df_var["Var€"].sum())
     total_var_pct = (total_var / total_pres) if total_pres else 0.0
 
     return {
-        "Total Presupuesto": total_pres,
-        "Total Real": total_real,
-        "Total Var€": total_var,
-        "Total Var%": total_var_pct,
+        "total_presupuesto": total_pres,
+        "total_real": total_real,
+        "total_var_eur": total_var,
+        "total_var_pct": total_var_pct,
     }
 
 
-def to_table_text(df_relevante: pd.DataFrame, max_rows: int = 30) -> str:
-    """Convierte tabla relevante a texto compacto para enviarlo a la IA."""
+def table_text(df_rel: pd.DataFrame, max_rows: int = 30) -> str:
     cols = ["Cuenta", "Presupuesto", "Real", "Var€", "Var%", "Impacto"]
-    view = df_relevante[cols].head(max_rows).copy()
-
-    # Formateo consistente (sin inventar, solo presentación)
-    # Nota: mantenemos números, var% como decimal.
+    view = df_rel[cols].head(max_rows).copy()
     return view.to_string(index=False)
+
+
+def to_excel_bytes(df_var: pd.DataFrame, df_rel: pd.DataFrame) -> bytes:
+    output = io.BytesIO()
+    with pd.ExcelWriter(output, engine="xlsxwriter") as writer:
+        df_var.to_excel(writer, sheet_name="Desviaciones", index=False)
+        df_rel.to_excel(writer, sheet_name="Relevantes", index=False)
+    return output.getvalue()
+
 
 
